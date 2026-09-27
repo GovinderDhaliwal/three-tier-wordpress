@@ -1,0 +1,1135 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  Three-tier VPC with public, private application (server), and private database
+  subnets distributed across two Availability Zones. Includes an Internet Gateway
+  for public egress and a single NAT Gateway for private subnet outbound access.
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: three-tier
+    Description: Prefix applied to the Name tag of all resources.
+
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: CIDR block for the VPC.
+    AllowedPattern: "^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})/(\\d{1,2})$"
+
+  PublicSubnet1Cidr:
+    Type: String
+    Default: 10.0.0.0/24
+    Description: CIDR block for the public subnet in AZ 1.
+
+  PublicSubnet2Cidr:
+    Type: String
+    Default: 10.0.1.0/24
+    Description: CIDR block for the public subnet in AZ 2.
+
+  AppSubnet1Cidr:
+    Type: String
+    Default: 10.0.10.0/24
+    Description: CIDR block for the private application (server) subnet in AZ 1.
+
+  AppSubnet2Cidr:
+    Type: String
+    Default: 10.0.11.0/24
+    Description: CIDR block for the private application (server) subnet in AZ 2.
+
+  DbSubnet1Cidr:
+    Type: String
+    Default: 10.0.20.0/24
+    Description: CIDR block for the private database subnet in AZ 1.
+
+  DbSubnet2Cidr:
+    Type: String
+    Default: 10.0.21.0/24
+    Description: CIDR block for the private database subnet in AZ 2.
+
+  DbInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    Description: RDS instance class for the MySQL database.
+
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 16384
+    Description: Allocated storage (GiB) for the MySQL database.
+
+  DbEngineVersion:
+    Type: String
+    Default: "8.0"
+    Description: MySQL engine version.
+
+  DbName:
+    Type: String
+    Default: appdb
+    Description: Initial database name created on the instance.
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9]*$"
+    MaxLength: 64
+
+  DbMasterUsername:
+    Type: String
+    Default: admin
+    Description: Master username for the MySQL database.
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]*$"
+    MinLength: 1
+    MaxLength: 16
+
+  RedisNodeType:
+    Type: String
+    Default: cache.t3.micro
+    Description: ElastiCache node type for the Redis object cache.
+
+  WebInstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 instance type for the WordPress web server.
+
+  WebAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: >
+      Latest Amazon Linux 2023 AMI, resolved automatically from the SSM public
+      parameter store. Do not override unless you need a specific AMI.
+
+  SshKeyName:
+    Type: String
+    Default: ""
+    Description: >
+      Optional EC2 key pair name for the instances. Leave blank to launch without
+      a key pair (connect via SSM Session Manager instead). Instances are in
+      private subnets, so there is no direct SSH access from the internet.
+
+# ---------------------------------------------------------------------------
+# Conditions
+# ---------------------------------------------------------------------------
+Conditions:
+  HasSshKey: !Not [!Equals [!Ref SshKeyName, ""]]
+
+# ---------------------------------------------------------------------------
+# Resources
+# ---------------------------------------------------------------------------
+Resources:
+
+  # --- VPC -----------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-vpc"
+
+  # --- Internet Gateway ----------------------------------------------------
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-igw"
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref Vpc
+
+  # --- Public Subnets ------------------------------------------------------
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Ref PublicSubnet1Cidr
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-subnet-1"
+        - Key: Tier
+          Value: public
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Ref PublicSubnet2Cidr
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-subnet-2"
+        - Key: Tier
+          Value: public
+
+  # --- Private Application (Server) Subnets --------------------------------
+  AppSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Ref AppSubnet1Cidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-app-subnet-1"
+        - Key: Tier
+          Value: application
+
+  AppSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Ref AppSubnet2Cidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-app-subnet-2"
+        - Key: Tier
+          Value: application
+
+  # --- Private Database Subnets --------------------------------------------
+  DbSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Ref DbSubnet1Cidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-db-subnet-1"
+        - Key: Tier
+          Value: database
+
+  DbSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Ref DbSubnet2Cidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-db-subnet-2"
+        - Key: Tier
+          Value: database
+
+  # --- NAT Gateway (single, in public subnet 1) ---------------------------
+  NatGatewayEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-nat-eip"
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEip.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-nat"
+
+  # --- Public Route Table --------------------------------------------------
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-public-rt"
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet1
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      SubnetId: !Ref PublicSubnet2
+
+  # --- Private Route Table (shared by app + db subnets) --------------------
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-private-rt"
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  AppSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref AppSubnet1
+
+  AppSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref AppSubnet2
+
+  DbSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref DbSubnet1
+
+  DbSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref DbSubnet2
+
+  # --- Database credentials (Secrets Manager) ------------------------------
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${EnvironmentName}-db-credentials"
+      Description: Master credentials for the MySQL RDS instance.
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DbMasterUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 20
+        ExcludePunctuation: true
+
+  # --- DB Subnet Group (spans both DB subnets, required by RDS) ------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for the MySQL RDS instance.
+      SubnetIds:
+        - !Ref DbSubnet1
+        - !Ref DbSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-db-subnet-group"
+
+  # --- DB Security Group (allow MySQL only from the app tier) --------------
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow MySQL access from the application subnets only.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: !Ref AppSubnet1Cidr
+          Description: MySQL from app subnet AZ 1
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: !Ref AppSubnet2Cidr
+          Description: MySQL from app subnet AZ 2
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-db-sg"
+
+  # --- MySQL RDS Instance (single-AZ, placed in DB subnet us-east-1a) ------
+  MySqlDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${EnvironmentName}-mysql"
+      Engine: mysql
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: !Ref DbAllocatedStorage
+      DBName: !Ref DbName
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DbSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DbSecurityGroup
+      AvailabilityZone: us-east-1a
+      MultiAZ: false
+      PubliclyAccessible: false
+      StorageType: gp3
+      StorageEncrypted: true
+      # Backups must be enabled (retention > 0) for a read replica to be created.
+      BackupRetentionPeriod: 1
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-mysql"
+        - Key: Tier
+          Value: database
+
+  # --- Read Replica (different AZ, for read-only queries) ------------------
+  MySqlReadReplica:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${EnvironmentName}-mysql-replica"
+      SourceDBInstanceIdentifier: !Ref MySqlDatabase
+      DBInstanceClass: !Ref DbInstanceClass
+      AvailabilityZone: us-east-1b
+      PubliclyAccessible: false
+      StorageType: gp3
+      # Engine, storage encryption, subnet group and credentials are inherited
+      # from the source instance for a same-region read replica.
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-mysql-replica"
+        - Key: Tier
+          Value: database
+
+  # --- Attach the secret to the DB instance --------------------------------
+  DbSecretAttachment:
+    Type: AWS::SecretsManager::SecretTargetAttachment
+    Properties:
+      SecretId: !Ref DbSecret
+      TargetId: !Ref MySqlDatabase
+      TargetType: AWS::RDS::DBInstance
+
+  # --- Allow the WordPress web server to reach MySQL -----------------------
+  DbIngressFromWeb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref DbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      SourceSecurityGroupId: !Ref WebSecurityGroup
+      Description: MySQL from the WordPress web server security group
+
+  # --- ElastiCache Redis (object cache) ------------------------------------
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow Redis (6379) from the WordPress web instances.
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-redis-sg"
+
+  RedisIngressFromWeb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RedisSecurityGroup
+      IpProtocol: tcp
+      FromPort: 6379
+      ToPort: 6379
+      SourceSecurityGroupId: !Ref WebSecurityGroup
+      Description: Redis from the WordPress web server security group
+
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Subnet group for the WordPress Redis object cache.
+      SubnetIds:
+        - !Ref AppSubnet1
+        - !Ref AppSubnet2
+
+  RedisCluster:
+    Type: AWS::ElastiCache::CacheCluster
+    Properties:
+      ClusterName: !Sub "${EnvironmentName}-redis"
+      Engine: redis
+      CacheNodeType: !Ref RedisNodeType
+      NumCacheNodes: 1
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref RedisSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-redis"
+        - Key: Tier
+          Value: cache
+
+  # --- EFS Security Group (NFS from the web instances) ---------------------
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow NFS (2049) from the WordPress web instances.
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-efs-sg"
+
+  EfsIngressFromWeb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref EfsSecurityGroup
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      SourceSecurityGroupId: !Ref WebSecurityGroup
+      Description: NFS from the WordPress web server security group
+
+  # --- EFS File System (shared wp-content storage) -------------------------
+  WordPressFileSystem:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-wordpress-efs"
+
+  EfsMountTargetAz1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref WordPressFileSystem
+      SubnetId: !Ref AppSubnet1
+      SecurityGroups:
+        - !Ref EfsSecurityGroup
+
+  EfsMountTargetAz2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref WordPressFileSystem
+      SubnetId: !Ref AppSubnet2
+      SecurityGroups:
+        - !Ref EfsSecurityGroup
+
+  # --- ALB Security Group (HTTP from the internet) -------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from the internet to the load balancer.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP from anywhere
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-alb-sg"
+
+  # --- Web Security Group (HTTP from the ALB only) -------------------------
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP from the ALB only; instances are private.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: HTTP from the Application Load Balancer
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-web-sg"
+
+  # --- IAM role so the instance can read the DB secret ---------------------
+  WebInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ReadDbSecret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DbSecret
+        - PolicyName: EfsClientMount
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                  - elasticfilesystem:DescribeMountTargets
+                Resource: !GetAtt WordPressFileSystem.Arn
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-web-role"
+
+  WebInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref WebInstanceRole
+
+  # --- Application Load Balancer (public subnets) --------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${EnvironmentName}-alb"
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-alb"
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${EnvironmentName}-tg"
+      VpcId: !Ref Vpc
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      Matcher:
+        # WordPress redirects "/" (302) to the install page before setup,
+        # so accept both 200 and 302 as healthy.
+        HttpCode: "200,302"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-tg"
+
+  WebListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  # --- Launch Template for WordPress instances -----------------------------
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${EnvironmentName}-web-lt"
+      LaunchTemplateData:
+        InstanceType: !Ref WebInstanceType
+        ImageId: !Ref WebAmiId
+        KeyName: !If [HasSshKey, !Ref SshKeyName, !Ref "AWS::NoValue"]
+        IamInstanceProfile:
+          Arn: !GetAtt WebInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref WebSecurityGroup
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${EnvironmentName}-wordpress"
+              - Key: Tier
+                Value: web
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash -xe
+            exec > /var/log/wordpress-bootstrap.log 2>&1
+
+            # Install web stack: Apache, PHP, MySQL client, tools
+            dnf update -y
+            dnf install -y httpd php php-mysqlnd php-fpm php-json php-gd php-mbstring \
+              php-pecl-redis mariadb105 wget tar jq amazon-efs-utils unzip
+
+            systemctl enable --now httpd
+
+            # ---------------------------------------------------------------
+            # Mount the shared EFS file system for wp-content
+            # ---------------------------------------------------------------
+            EFS_ID="${WordPressFileSystem}"
+            EFS_MOUNT=/mnt/efs
+            mkdir -p "$EFS_MOUNT"
+
+            # Wait for at least one mount target to be available before mounting
+            for i in $(seq 1 30); do
+              if mount -t efs -o tls "$EFS_ID":/ "$EFS_MOUNT"; then
+                break
+              fi
+              echo "EFS mount attempt $i failed; retrying in 10s..."
+              sleep 10
+            done
+
+            # Persist the mount across reboots (EFS mount helper + TLS)
+            echo "$EFS_ID:/ $EFS_MOUNT efs _netdev,tls 0 0" >> /etc/fstab
+
+            # Fetch DB credentials from Secrets Manager
+            SECRET_JSON=$(aws secretsmanager get-secret-value \
+              --secret-id "${DbSecret}" \
+              --region "${AWS::Region}" \
+              --query SecretString --output text)
+            DB_USER=$(echo "$SECRET_JSON" | jq -r .username)
+            DB_PASS=$(echo "$SECRET_JSON" | jq -r .password)
+            DB_HOST="${MySqlDatabase.Endpoint.Address}"
+            DB_PORT="${MySqlDatabase.Endpoint.Port}"
+            DB_READ_HOST="${MySqlReadReplica.Endpoint.Address}"
+            DB_READ_PORT="${MySqlReadReplica.Endpoint.Port}"
+            DB_NAME="${DbName}"
+            REDIS_HOST="${RedisCluster.RedisEndpoint.Address}"
+            REDIS_PORT="${RedisCluster.RedisEndpoint.Port}"
+
+            # Download and install WordPress core to the local web root
+            cd /tmp
+            wget -q https://wordpress.org/latest.tar.gz
+            tar -xzf latest.tar.gz
+            cp -r wordpress/* /var/www/html/
+
+            # Build wp-config.php from the sample
+            cd /var/www/html
+            cp wp-config-sample.php wp-config.php
+            sed -i "s/database_name_here/$DB_NAME/" wp-config.php
+            sed -i "s/username_here/$DB_USER/" wp-config.php
+            sed -i "s/password_here/$DB_PASS/" wp-config.php
+            sed -i "s/localhost/$DB_HOST:$DB_PORT/" wp-config.php
+
+            # Inject fresh WordPress salts
+            SALTS=$(wget -q -O - https://api.wordpress.org/secret-key/1.1/salt/)
+            printf '%s\n' "$SALTS" > /tmp/salts.txt
+            sed -i "/put your unique phrase here/d" wp-config.php
+            sed -i "/#@-/r /tmp/salts.txt" wp-config.php
+
+            # ---------------------------------------------------------------
+            # Redis object cache configuration.
+            # The Redis Object Cache drop-in reads these constants from
+            # wp-config.php. Inserted before the "stop editing" marker.
+            # ---------------------------------------------------------------
+            REDIS_CONFIG="define( 'WP_REDIS_HOST', '$REDIS_HOST' );\n"
+            REDIS_CONFIG="$REDIS_CONFIG""define( 'WP_REDIS_PORT', $REDIS_PORT );\n"
+            REDIS_CONFIG="$REDIS_CONFIG""define( 'WP_REDIS_TIMEOUT', 1 );\n"
+            REDIS_CONFIG="$REDIS_CONFIG""define( 'WP_REDIS_READ_TIMEOUT', 1 );\n"
+            REDIS_CONFIG="$REDIS_CONFIG""define( 'WP_CACHE', true );\n"
+            sed -i "/That's all, stop editing/i $REDIS_CONFIG" wp-config.php
+
+            # ---------------------------------------------------------------
+            # Read/write splitting with HyperDB.
+            # WordPress core has no native way to send reads to a replica, so
+            # we install the HyperDB drop-in and configure it to route write
+            # queries to the primary and read queries to the read replica.
+            # ---------------------------------------------------------------
+            # db-config.php lives in the WP root and is read by the HyperDB drop-in.
+            cat > /var/www/html/db-config.php <<PHPEOF
+            <?php
+            /**
+             * HyperDB configuration: primary for writes, replica for reads.
+             */
+            \$wpdb->save_queries = false;
+            \$wpdb->persistent = false;
+            \$wpdb->max_connections = 10;
+            \$wpdb->check_tcp_responsiveness = true;
+
+            // Primary (read + write). Datacenter/dc left generic.
+            \$wpdb->add_database(array(
+                'host'     => '$DB_HOST:$DB_PORT',
+                'user'     => '$DB_USER',
+                'password' => '$DB_PASS',
+                'name'     => '$DB_NAME',
+                'write'    => 1,
+                'read'     => 0,
+            ));
+
+            // Read replica (read-only).
+            \$wpdb->add_database(array(
+                'host'     => '$DB_READ_HOST:$DB_READ_PORT',
+                'user'     => '$DB_USER',
+                'password' => '$DB_PASS',
+                'name'     => '$DB_NAME',
+                'write'    => 0,
+                'read'     => 1,
+            ));
+            PHPEOF
+            chown apache:apache /var/www/html/db-config.php
+            chmod 640 /var/www/html/db-config.php
+
+            # ---------------------------------------------------------------
+            # Put wp-content on shared EFS storage.
+            # Seed it once (first instance wins via an atomic mkdir lock),
+            # then bind-mount the shared directory over the local web root
+            # so uploads, plugins, and themes are shared across all instances.
+            # ---------------------------------------------------------------
+            EFS_WP_CONTENT="$EFS_MOUNT/wp-content"
+
+            if mkdir "$EFS_MOUNT/.seed-lock" 2>/dev/null; then
+              # This instance won the lock: seed wp-content if not present yet
+              if [ ! -d "$EFS_WP_CONTENT" ]; then
+                cp -r /var/www/html/wp-content "$EFS_WP_CONTENT"
+                # Install the HyperDB drop-in so read/write splitting is active.
+                # The drop-in must live at wp-content/db.php (shared via EFS).
+                wget -q -O "$EFS_WP_CONTENT/db.php" \
+                  https://plugins.svn.wordpress.org/hyperdb/trunk/db.php || \
+                  echo "WARNING: failed to download HyperDB db.php drop-in"
+
+                # Install the Redis Object Cache plugin + object-cache.php drop-in.
+                # The plugin package contains includes/object-cache.php which must
+                # be copied to wp-content/object-cache.php to activate caching.
+                mkdir -p "$EFS_WP_CONTENT/plugins"
+                cd /tmp
+                if wget -q -O redis-cache.zip \
+                    https://downloads.wordpress.org/plugin/redis-cache.latest-stable.zip; then
+                  unzip -q -o redis-cache.zip -d "$EFS_WP_CONTENT/plugins"
+                  cp "$EFS_WP_CONTENT/plugins/redis-cache/includes/object-cache.php" \
+                    "$EFS_WP_CONTENT/object-cache.php" || \
+                    echo "WARNING: object-cache.php drop-in not found in plugin package"
+                else
+                  echo "WARNING: failed to download redis-cache plugin"
+                fi
+
+                chown -R apache:apache "$EFS_WP_CONTENT"
+              fi
+              touch "$EFS_MOUNT/.seed-complete"
+              rmdir "$EFS_MOUNT/.seed-lock"
+            else
+              # Another instance is seeding; wait until it finishes
+              for i in $(seq 1 30); do
+                [ -f "$EFS_MOUNT/.seed-complete" ] && break
+                echo "Waiting for wp-content seed to complete ($i)..."
+                sleep 5
+              done
+            fi
+
+            # Bind-mount shared wp-content over the local copy
+            mount --bind "$EFS_WP_CONTENT" /var/www/html/wp-content
+            echo "$EFS_WP_CONTENT /var/www/html/wp-content none bind 0 0" >> /etc/fstab
+
+            # Permissions
+            chown -R apache:apache /var/www/html
+            find /var/www/html -type d -exec chmod 755 {} \;
+            find /var/www/html -type f -exec chmod 644 {} \;
+
+            systemctl restart httpd
+            echo "WordPress bootstrap complete."
+
+  # --- Auto Scaling Group (private app subnets, multi-AZ) ------------------
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    # Ensure EFS mount targets exist before instances try to mount the file system.
+    DependsOn:
+      - EfsMountTargetAz1
+      - EfsMountTargetAz2
+    Properties:
+      AutoScalingGroupName: !Sub "${EnvironmentName}-web-asg"
+      MinSize: "2"
+      MaxSize: "3"
+      DesiredCapacity: "2"
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      VPCZoneIdentifier:
+        - !Ref AppSubnet1
+        - !Ref AppSubnet2
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      TargetGroupARNs:
+        - !Ref WebTargetGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-wordpress"
+          PropagateAtLaunch: true
+    CreationPolicy:
+      ResourceSignal:
+        Count: 0
+        Timeout: PT15M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT10M
+
+  # --- AWS WAF Web ACL (SQLi + XSS/common managed rules) -------------------
+  # Scope CLOUDFRONT web ACLs must be created in us-east-1 (this stack's region).
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub "${EnvironmentName}-web-acl"
+      Scope: CLOUDFRONT
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub "${EnvironmentName}-web-acl"
+      Rules:
+        # SQL injection protection (AWS managed).
+        - Name: AWS-AWSManagedRulesSQLiRuleSet
+          Priority: 1
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesSQLiRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: SQLiRuleSet
+        # Common Rule Set (AWS managed) - includes cross-site scripting (XSS) rules.
+        - Name: AWS-AWSManagedRulesCommonRuleSet
+          Priority: 2
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: CommonRuleSet
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-web-acl"
+
+  # --- CloudFront Distribution (ALB origin) --------------------------------
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${EnvironmentName} WordPress distribution"
+        HttpVersion: http2
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        WebACLId: !GetAtt WebAcl.Arn
+        Origins:
+          - Id: AlbOrigin
+            DomainName: !GetAtt LoadBalancer.DNSName
+            CustomOriginConfig:
+              OriginProtocolPolicy: http-only
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginSSLProtocols:
+                - TLSv1.2
+        DefaultCacheBehavior:
+          TargetOriginId: AlbOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          # Managed policies: CachingDisabled + AllViewer so WordPress receives
+          # all headers, cookies, and query strings (dynamic, uncached content).
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: 216adef6-5c7f-47e4-b989-5492eafa07d3
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-cloudfront"
+
+  # --- CloudWatch Dashboard ------------------------------------------------
+  MonitoringDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${EnvironmentName}-dashboard"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "EC2 CPU Utilization (ASG)",
+                "region": "${AWS::Region}",
+                "stat": "Average",
+                "period": 300,
+                "view": "timeSeries",
+                "yAxis": { "left": { "min": 0, "max": 100 } },
+                "metrics": [
+                  [ "AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${WebAutoScalingGroup}" ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "RDS CPU Utilization (primary + replica)",
+                "region": "${AWS::Region}",
+                "stat": "Average",
+                "period": 300,
+                "view": "timeSeries",
+                "yAxis": { "left": { "min": 0, "max": 100 } },
+                "metrics": [
+                  [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${MySqlDatabase}", { "label": "primary" } ],
+                  [ "...", "${MySqlReadReplica}", { "label": "replica" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 16,
+              "y": 0,
+              "width": 8,
+              "height": 6,
+              "properties": {
+                "title": "ALB Request Count",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 300,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}" ]
+                ]
+              }
+            }
+          ]
+        }
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+  VpcId:
+    Description: The ID of the VPC.
+    Value: !Ref Vpc
+    Export:
+      Name: !Sub "${EnvironmentName}-VpcId"
+
+  PublicSubnets:
+    Description: Comma-separated list of public subnet IDs.
+    Value: !Join [",", [!Ref PublicSubnet1, !Ref PublicSubnet2]]
+    Export:
+      Name: !Sub "${EnvironmentName}-PublicSubnets"
+
+  AppSubnets:
+    Description: Comma-separated list of private application subnet IDs.
+    Value: !Join [",", [!Ref AppSubnet1, !Ref AppSubnet2]]
+    Export:
+      Name: !Sub "${EnvironmentName}-AppSubnets"
+
+  DbSubnets:
+    Description: Comma-separated list of private database subnet IDs.
+    Value: !Join [",", [!Ref DbSubnet1, !Ref DbSubnet2]]
+    Export:
+      Name: !Sub "${EnvironmentName}-DbSubnets"
+
+  NatGatewayId:
+    Description: The ID of the NAT Gateway.
+    Value: !Ref NatGateway
+    Export:
+      Name: !Sub "${EnvironmentName}-NatGatewayId"
+
+  DbEndpointAddress:
+    Description: Connection endpoint (hostname) for the MySQL instance.
+    Value: !GetAtt MySqlDatabase.Endpoint.Address
+    Export:
+      Name: !Sub "${EnvironmentName}-DbEndpointAddress"
+
+  DbEndpointPort:
+    Description: Connection port for the MySQL instance.
+    Value: !GetAtt MySqlDatabase.Endpoint.Port
+    Export:
+      Name: !Sub "${EnvironmentName}-DbEndpointPort"
+
+  DbReadReplicaEndpointAddress:
+    Description: Connection endpoint (hostname) for the MySQL read replica.
+    Value: !GetAtt MySqlReadReplica.Endpoint.Address
+    Export:
+      Name: !Sub "${EnvironmentName}-DbReadReplicaEndpointAddress"
+
+  RedisEndpointAddress:
+    Description: Connection endpoint (hostname) for the Redis object cache.
+    Value: !GetAtt RedisCluster.RedisEndpoint.Address
+    Export:
+      Name: !Sub "${EnvironmentName}-RedisEndpointAddress"
+
+  DbSecretArn:
+    Description: ARN of the Secrets Manager secret holding the DB credentials.
+    Value: !Ref DbSecret
+    Export:
+      Name: !Sub "${EnvironmentName}-DbSecretArn"
+
+  DbSecurityGroupId:
+    Description: The ID of the database security group.
+    Value: !Ref DbSecurityGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-DbSecurityGroupId"
+
+  EfsFileSystemId:
+    Description: The ID of the shared EFS file system.
+    Value: !Ref WordPressFileSystem
+    Export:
+      Name: !Sub "${EnvironmentName}-EfsFileSystemId"
+
+  LoadBalancerDnsName:
+    Description: Public DNS name of the Application Load Balancer.
+    Value: !GetAtt LoadBalancer.DNSName
+    Export:
+      Name: !Sub "${EnvironmentName}-LoadBalancerDnsName"
+
+  LoadBalancerUrl:
+    Description: Direct URL to the load balancer (origin; bypasses CloudFront/WAF).
+    Value: !Sub "http://${LoadBalancer.DNSName}"
+    Export:
+      Name: !Sub "${EnvironmentName}-LoadBalancerUrl"
+
+  CloudFrontDomainName:
+    Description: Domain name of the CloudFront distribution.
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub "${EnvironmentName}-CloudFrontDomainName"
+
+  WordPressUrl:
+    Description: URL to reach the WordPress site (via CloudFront + WAF).
+    Value: !Sub "https://${CloudFrontDistribution.DomainName}"
+    Export:
+      Name: !Sub "${EnvironmentName}-WordPressUrl"
+
+  WebAclArn:
+    Description: ARN of the WAF web ACL attached to CloudFront.
+    Value: !GetAtt WebAcl.Arn
+    Export:
+      Name: !Sub "${EnvironmentName}-WebAclArn"
+
+  DashboardUrl:
+    Description: URL to the CloudWatch monitoring dashboard.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${EnvironmentName}-dashboard"
+    Export:
+      Name: !Sub "${EnvironmentName}-DashboardUrl"

@@ -1,0 +1,17 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python (cfn-lint local runs)
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# AWS / local secrets — never commit credentials
+.aws/
+*.pem
+*.env
+aws-credentials*

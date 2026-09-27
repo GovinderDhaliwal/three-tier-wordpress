@@ -1,0 +1,76 @@
+name: Deploy CloudFormation
+
+# Deploy the three-tier WordPress stack on every push to main.
+# Manual runs are also allowed via the "Run workflow" button.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "vpc-three-tier.yaml"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+# Prevent overlapping deployments from racing against the same stack.
+concurrency:
+  group: cloudformation-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  STACK_NAME: three-tier-vpc
+  TEMPLATE_FILE: vpc-three-tier.yaml
+
+jobs:
+  deploy:
+    name: Validate and deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install cfn-lint
+        run: pip install cfn-lint
+
+      - name: Lint the CloudFormation template
+        # Fail the build on errors; the hard-coded-AZ warnings (W3010) are
+        # expected, so warnings alone do not block the deploy.
+        run: cfn-lint "${TEMPLATE_FILE}"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate template with CloudFormation
+        run: |
+          aws cloudformation validate-template \
+            --template-body "file://${TEMPLATE_FILE}" \
+            --region "${AWS_REGION}"
+
+      - name: Deploy CloudFormation stack
+        run: |
+          aws cloudformation deploy \
+            --template-file "${TEMPLATE_FILE}" \
+            --stack-name "${STACK_NAME}" \
+            --region "${AWS_REGION}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset
+
+      - name: Show stack outputs
+        run: |
+          aws cloudformation describe-stacks \
+            --stack-name "${STACK_NAME}" \
+            --region "${AWS_REGION}" \
+            --query "Stacks[0].Outputs" \
+            --output table
