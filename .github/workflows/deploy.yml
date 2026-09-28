@@ -41,9 +41,10 @@ jobs:
         run: pip install cfn-lint
 
       - name: Lint the CloudFormation template
-        # Fail the build on errors; the hard-coded-AZ warnings (W3010) are
-        # expected, so warnings alone do not block the deploy.
-        run: cfn-lint "${TEMPLATE_FILE}"
+        # Fail the build only on errors. The hard-coded-AZ warnings (W3010) are
+        # intentional (RDS primary in us-east-1a, replica in us-east-1b), so we
+        # ignore that rule to avoid failing the build on an accepted warning.
+        run: cfn-lint "${TEMPLATE_FILE}" --ignore-checks W3010
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
