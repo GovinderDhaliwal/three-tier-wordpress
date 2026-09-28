@@ -386,6 +386,8 @@ Resources:
           Value: !Sub "${EnvironmentName}-mysql"
         - Key: Tier
           Value: database
+        - Key: Backup
+          Value: daily
 
   # --- Read Replica (different AZ, for read-only queries) ------------------
   MySqlReadReplica:
@@ -406,6 +408,8 @@ Resources:
           Value: !Sub "${EnvironmentName}-mysql-replica"
         - Key: Tier
           Value: database
+        - Key: Backup
+          Value: daily
 
   # --- Attach the secret to the DB instance --------------------------------
   DbSecretAttachment:
@@ -502,6 +506,8 @@ Resources:
       FileSystemTags:
         - Key: Name
           Value: !Sub "${EnvironmentName}-wordpress-efs"
+        - Key: Backup
+          Value: daily
 
   EfsMountTargetAz1:
     Type: AWS::EFS::MountTarget
@@ -662,6 +668,9 @@ Resources:
                 Value: !Sub "${EnvironmentName}-wordpress"
               - Key: Tier
                 Value: web
+              # Selected by the AWS Backup plan (tag-based selection).
+              - Key: Backup
+                Value: daily
         UserData:
           Fn::Base64: !Sub |
             #!/bin/bash -xe
@@ -957,6 +966,60 @@ Resources:
         - Key: Name
           Value: !Sub "${EnvironmentName}-cloudfront"
 
+  # --- AWS Backup: vault, role, plan, and selection ------------------------
+  BackupVault:
+    Type: AWS::Backup::BackupVault
+    Properties:
+      BackupVaultName: !Sub "${EnvironmentName}-backup-vault"
+
+  BackupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: backup.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-backup-role"
+
+  BackupPlan:
+    Type: AWS::Backup::BackupPlan
+    Properties:
+      BackupPlan:
+        BackupPlanName: !Sub "${EnvironmentName}-daily-backup-plan"
+        BackupPlanRule:
+          - RuleName: DailyRetain30Days
+            TargetBackupVault: !Ref BackupVault
+            # Daily at 05:00 UTC.
+            ScheduleExpression: cron(0 5 * * ? *)
+            # Allow 1 hour to start and 8 hours to finish each backup job.
+            StartWindowMinutes: 60
+            CompletionWindowMinutes: 480
+            Lifecycle:
+              DeleteAfterDays: 30
+
+  BackupSelection:
+    Type: AWS::Backup::BackupSelection
+    Properties:
+      BackupPlanId: !Ref BackupPlan
+      BackupSelection:
+        SelectionName: !Sub "${EnvironmentName}-backup-selection"
+        IamRoleArn: !GetAtt BackupRole.Arn
+        # Tag-based selection: any resource tagged Backup=daily is backed up.
+        # This covers RDS (primary + replica), EFS, and the ASG-launched
+        # EC2 instances, all of which carry the Backup=daily tag.
+        ListOfTags:
+          - ConditionType: STRINGEQUALS
+            ConditionKey: Backup
+            ConditionValue: daily
+
   # --- CloudWatch Dashboard ------------------------------------------------
   MonitoringDashboard:
     Type: AWS::CloudWatch::Dashboard
@@ -1127,6 +1190,12 @@ Outputs:
     Value: !GetAtt WebAcl.Arn
     Export:
       Name: !Sub "${EnvironmentName}-WebAclArn"
+
+  BackupVaultName:
+    Description: Name of the AWS Backup vault storing recovery points.
+    Value: !Ref BackupVault
+    Export:
+      Name: !Sub "${EnvironmentName}-BackupVaultName"
 
   DashboardUrl:
     Description: URL to the CloudWatch monitoring dashboard.
